@@ -191,7 +191,9 @@ static void finishWavCommit(uint32_t id, bool keep_new) {
   LittleFS.rename(bak, path);
 }
 
-static bool replaceFileAtomically(const char* final_path, const char* temp_path, const char* backup_path) {
+static const char* kSaveJournal = "/save.jnl";
+
+static bool replaceFileAtomically(const char* final_path, const char* temp_path, const char* backup_path, bool keep_backup) {
   if (LittleFS.exists(backup_path)) {
     LittleFS.remove(backup_path);
   }
@@ -207,13 +209,13 @@ static bool replaceFileAtomically(const char* final_path, const char* temp_path,
     LittleFS.remove(temp_path);
     return false;
   }
-  if (LittleFS.exists(backup_path)) {
+  if (!keep_backup && LittleFS.exists(backup_path)) {
     LittleFS.remove(backup_path);
   }
   return true;
 }
 
-bool storeSaveIndex() {
+static bool saveIndexInternal(bool keep_backup) {
   const char* temp_path = "/schedule.tmp";
   const char* backup_path = "/schedule.bak";
   File f = LittleFS.open(temp_path, "w");
@@ -236,11 +238,137 @@ bool storeSaveIndex() {
     LittleFS.remove(temp_path);
     return false;
   }
-  if (!replaceFileAtomically(kIndexPath, temp_path, backup_path)) {
+  if (!replaceFileAtomically(kIndexPath, temp_path, backup_path, keep_backup)) {
     return false;
   }
   g_prefs.putUInt("next_id", g_next_id);
   return true;
+}
+
+bool storeSaveIndex() {
+  return saveIndexInternal(false);
+}
+
+static bool writeSaveJournal(uint32_t id) {
+  File f = LittleFS.open(kSaveJournal, "w");
+  if (!f) {
+    return false;
+  }
+  int n = f.printf("%lu\n", static_cast<unsigned long>(id));
+  f.flush();
+  f.close();
+  if (n <= 0) {
+    LittleFS.remove(kSaveJournal);
+    return false;
+  }
+  return true;
+}
+
+static void removeIfExists(const char* path) {
+  if (LittleFS.exists(path)) {
+    LittleFS.remove(path);
+  }
+}
+
+static const char* baseName(const char* name) {
+  if (!name) {
+    return "";
+  }
+  const char* slash = strrchr(name, '/');
+  return slash ? slash + 1 : name;
+}
+
+static bool endsWith(const char* name, const char* suffix) {
+  size_t n = strlen(name);
+  size_t s = strlen(suffix);
+  return n >= s && strcmp(name + n - s, suffix) == 0;
+}
+
+static void removeLeftoverBackups() {
+  File root = LittleFS.open("/");
+  if (!root) {
+    return;
+  }
+  File entry = root.openNextFile();
+  while (entry) {
+    const char* name = baseName(entry.name());
+    bool drop = endsWith(name, ".bak") || endsWith(name, ".tmp");
+    char path[32];
+    snprintf(path, sizeof(path), "/%s", name);
+    entry.close();
+    if (drop) {
+      LittleFS.remove(path);
+    }
+    entry = root.openNextFile();
+  }
+  root.close();
+}
+
+static bool indexFileHasId(uint32_t id) {
+  if (!LittleFS.exists(kIndexPath)) {
+    return false;
+  }
+  File f = LittleFS.open(kIndexPath, "r");
+  if (!f) {
+    return false;
+  }
+  f.readStringUntil('\n');
+  bool found = false;
+  while (f.available()) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) {
+      continue;
+    }
+    uint32_t line_id = strtoul(line.c_str(), nullptr, 10);
+    if (line_id == id) {
+      found = true;
+      break;
+    }
+  }
+  f.close();
+  return found;
+}
+
+static void recoverInterruptedSave() {
+  if (!LittleFS.exists(kSaveJournal)) {
+    removeLeftoverBackups();
+    return;
+  }
+  uint32_t id = 0;
+  File journal = LittleFS.open(kSaveJournal, "r");
+  if (journal) {
+    String line = journal.readStringUntil('\n');
+    journal.close();
+    id = strtoul(line.c_str(), nullptr, 10);
+  }
+  // A leftover index backup means the new index was written but the save
+  // was not finished, so roll the index back before deciding the WAV.
+  // 索引备份还在，说明新索引写过但保存没结束，先退回旧索引再处理录音。
+  if (LittleFS.exists("/schedule.bak")) {
+    removeIfExists(kIndexPath);
+    LittleFS.rename("/schedule.bak", kIndexPath);
+  }
+  removeIfExists("/schedule.tmp");
+  if (id != 0) {
+    char path[24];
+    char bak[24];
+    char tmp[24];
+    wavPathFor(id, path, sizeof(path));
+    wavBackupPathFor(id, bak, sizeof(bak));
+    wavTempPathFor(id, tmp, sizeof(tmp));
+    removeIfExists(tmp);
+    if (LittleFS.exists(bak)) {
+      removeIfExists(path);
+      LittleFS.rename(bak, path);
+    } else if (!indexFileHasId(id)) {
+      // The new recording never made it into the saved index.
+      // 这份新录音还没写进已保存的索引，不能留下来。
+      removeIfExists(path);
+    }
+  }
+  removeIfExists(kSaveJournal);
+  removeLeftoverBackups();
 }
 
 static void parseLine(char* line) {
@@ -337,6 +465,7 @@ bool storeBegin() {
     g_ready = false;
     return false;
   }
+  recoverInterruptedSave();
   g_ready = loadIndex();
   storeSort();
   return g_ready;
@@ -401,8 +530,13 @@ bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample
       discardWavTemp(copy.id);
       return false;
     }
+    if (!writeSaveJournal(copy.id)) {
+      discardWavTemp(copy.id);
+      return false;
+    }
     if (!commitWavTemp(copy.id)) {
       discardWavTemp(copy.id);
+      removeIfExists(kSaveJournal);
       return false;
     }
     copy.has_wav = 1;
@@ -424,7 +558,7 @@ bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample
     g_next_id = copy.id + 1;
   }
   storeSort();
-  if (!storeSaveIndex()) {
+  if (!saveIndexInternal(wrote_wav)) {
     if (inserting) {
       int now = storeFindById(copy.id);
       if (now >= 0) {
@@ -443,11 +577,16 @@ bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample
     g_next_id = previous_next;
     if (wrote_wav) {
       finishWavCommit(copy.id, false);
+      removeIfExists(kSaveJournal);
     }
     return false;
   }
   if (wrote_wav) {
+    // Keep both backups until the journal is gone. Boot rolls back while the journal remains.
+    // 日志删掉之前保留两份备份。日志还在时，开机按未完成保存回退。
+    removeIfExists(kSaveJournal);
     finishWavCommit(copy.id, true);
+    removeIfExists("/schedule.bak");
   }
   return true;
 }
