@@ -30,7 +30,7 @@ const ScheduleItem* storeItem(int index);
 ScheduleItem* storeMutable(int index);
 int storeFindById(uint32_t id);
 uint32_t storeNextId();
-bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample_count);
+bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample_count, bool create_new);
 bool storeDelete(uint32_t id);
 bool storeSaveIndex();
 bool storeLoadWav(uint32_t id, int16_t** samples_out, size_t* count_out);

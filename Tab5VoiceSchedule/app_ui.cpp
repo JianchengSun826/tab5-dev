@@ -785,7 +785,7 @@ static void saveDraft() {
       g_draft.has_wav = storeItem(idx)->has_wav;
     }
   }
-  if (!storeUpsert(g_draft, samples, count)) {
+  if (!storeUpsert(g_draft, samples, count, !g_editing_existing)) {
     setStatus(storeReady() ? "保存失败，空间或条目已满" : "存储不可用 / Storage unavailable");
     return;
   }

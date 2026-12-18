@@ -632,18 +632,37 @@ int storeFindById(uint32_t id) {
   return -1;
 }
 
-uint32_t storeNextId() { return g_next_id; }
+uint32_t storeNextId() {
+  // Load the index first so a draft created while storage was down does not reuse an id.
+  // 先加载索引，避免存储恢复前建的草稿占用已有编号。
+  recoverStore();
+  return g_next_id;
+}
 
-bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample_count) {
+bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample_count, bool create_new) {
   if (!recoverStore()) {
     return false;
   }
-  int idx = storeFindById(item.id);
+  ScheduleItem copy = item;
+  if (create_new) {
+    // The draft may have taken its id before recovery loaded the saved items.
+    // 草稿可能在恢复加载之前就取了编号，新建时不能拿它去覆盖已有条目。
+    copy.id = g_next_id == 0 ? 1 : g_next_id;
+    while (storeFindById(copy.id) >= 0) {
+      if (copy.id == UINT32_MAX) {
+        return false;
+      }
+      ++copy.id;
+    }
+  }
+  int idx = storeFindById(copy.id);
   bool inserting = idx < 0;
+  if (create_new && !inserting) {
+    return false;
+  }
   if (inserting && g_count >= kMaxItems) {
     return false;
   }
-  ScheduleItem copy = item;
   sanitizeTitle(copy.title);
   bool wrote_wav = false;
   if (samples && sample_count > 0) {
