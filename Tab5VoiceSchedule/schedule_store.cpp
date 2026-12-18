@@ -193,8 +193,17 @@ static void finishWavCommit(uint32_t id, bool keep_new) {
 
 static const char* kSaveJournal = "/save.jnl";
 
+static bool restoreMissingFile(const char* final_path, const char* backup_path) {
+  if (LittleFS.exists(final_path) || !LittleFS.exists(backup_path)) {
+    return true;
+  }
+  return LittleFS.rename(backup_path, final_path) && LittleFS.exists(final_path);
+}
+
 static bool replaceFileAtomically(const char* final_path, const char* temp_path, const char* backup_path, bool keep_backup) {
-  if (LittleFS.exists(backup_path)) {
+  // If the live index is missing, the backup may be the only remaining copy.
+  // 正式索引不在时，备份可能是仅剩的一份，不能先删掉。
+  if (LittleFS.exists(backup_path) && LittleFS.exists(final_path)) {
     LittleFS.remove(backup_path);
   }
   bool had_old = LittleFS.exists(final_path);
@@ -209,7 +218,7 @@ static bool replaceFileAtomically(const char* final_path, const char* temp_path,
     LittleFS.remove(temp_path);
     return false;
   }
-  if (!keep_backup && LittleFS.exists(backup_path)) {
+  if (!keep_backup && LittleFS.exists(final_path) && LittleFS.exists(backup_path)) {
     LittleFS.remove(backup_path);
   }
   return true;
@@ -218,6 +227,9 @@ static bool replaceFileAtomically(const char* final_path, const char* temp_path,
 static bool saveIndexInternal(bool keep_backup) {
   const char* temp_path = "/schedule.tmp";
   const char* backup_path = "/schedule.bak";
+  if (!LittleFS.exists(kIndexPath) && LittleFS.exists(backup_path)) {
+    return false;
+  }
   File f = LittleFS.open(temp_path, "w");
   if (!f) {
     return false;
@@ -350,12 +362,12 @@ static void removeLeftoverTemps() {
   root.close();
 }
 
-static void recoverInterruptedSave() {
+static bool recoverInterruptedSave() {
   if (!LittleFS.exists(kSaveJournal)) {
     // Keep .bak files until loadIndex can restore them if the live file is missing.
     // 先留下 .bak。如果正式文件不在，loadIndex 还要用备份恢复。
     removeLeftoverTemps();
-    return;
+    return true;
   }
   uint32_t id = 0;
   File journal = LittleFS.open(kSaveJournal, "r");
@@ -369,7 +381,9 @@ static void recoverInterruptedSave() {
   // 索引备份还在，说明新索引写过但保存没结束，先退回旧索引再处理录音。
   if (LittleFS.exists("/schedule.bak")) {
     removeIfExists(kIndexPath);
-    LittleFS.rename("/schedule.bak", kIndexPath);
+    if (!LittleFS.rename("/schedule.bak", kIndexPath) || !LittleFS.exists(kIndexPath)) {
+      return false;
+    }
   }
   removeIfExists("/schedule.tmp");
   if (id != 0) {
@@ -389,8 +403,12 @@ static void recoverInterruptedSave() {
       removeIfExists(path);
     }
   }
+  if (!LittleFS.exists(kIndexPath) && LittleFS.exists("/schedule.bak")) {
+    return false;
+  }
   removeIfExists(kSaveJournal);
   removeLeftoverBackups();
+  return true;
 }
 
 static void parseLine(char* line) {
@@ -434,13 +452,16 @@ static void parseLine(char* line) {
 static bool loadIndex() {
   g_count = 0;
   const char* backup_path = "/schedule.bak";
-  if (!LittleFS.exists(kIndexPath) && LittleFS.exists(backup_path)) {
-    LittleFS.rename(backup_path, kIndexPath);
-  } else if (LittleFS.exists(backup_path)) {
+  if (!restoreMissingFile(kIndexPath, backup_path)) {
+    return false;
+  }
+  if (LittleFS.exists(kIndexPath) && LittleFS.exists(backup_path)) {
     LittleFS.remove(backup_path);
   }
   if (!LittleFS.exists(kIndexPath)) {
-    return true;
+    // No index and no backup is a first boot. A leftover backup must not be treated as empty.
+    // 没有索引也没有备份，才是第一次启动。备份还在时不能当成空日程。
+    return !LittleFS.exists(backup_path);
   }
   File f = LittleFS.open(kIndexPath, "r");
   if (!f) {
@@ -488,7 +509,10 @@ bool storeBegin() {
     g_ready = false;
     return false;
   }
-  recoverInterruptedSave();
+  if (!recoverInterruptedSave()) {
+    g_ready = false;
+    return false;
+  }
   g_ready = loadIndex();
   storeSort();
   return g_ready;
