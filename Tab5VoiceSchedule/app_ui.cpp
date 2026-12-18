@@ -356,7 +356,11 @@ static void drawHome() {
   useFont(false);
   M5.Display.setTextDatum(top_left);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  M5.Display.drawString("今天和之后 / Today and later。点一条可改、删、回放。", 16, 84);
+  if (!storeReady()) {
+    M5.Display.drawString("存储不可用，日程无法保存 / Storage unavailable", 16, 84);
+  } else {
+    M5.Display.drawString("今天和之后 / Today and later。点一条可改、删、回放。", 16, 84);
+  }
 
   int indices[kMaxItems];
   int n = storeUpcomingIndices(indices, kMaxItems, g_now_y, g_now_mo, g_now_d);
@@ -781,7 +785,7 @@ static void saveDraft() {
     }
   }
   if (!storeUpsert(g_draft, samples, count)) {
-    setStatus("保存失败，空间或条目已满");
+    setStatus(storeReady() ? "保存失败，空间或条目已满" : "存储不可用 / Storage unavailable");
     return;
   }
   g_draft_has_new_audio = false;
@@ -967,7 +971,7 @@ static void handleTap(int x, int y) {
     if (hit(del, x, y)) {
       audioStopPlayback();
       if (!storeDelete(g_detail_id)) {
-        setStatus("删除失败 / Delete failed");
+        setStatus(storeReady() ? "删除失败 / Delete failed" : "存储不可用 / Storage unavailable");
         return;
       }
       g_screen = ScreenHome;
@@ -1179,7 +1183,12 @@ static void handleTap(int x, int y) {
       if (idx >= 0) {
         ScheduleItem* item = storeMutable(idx);
         item->dismissed = 1;
-        storeSaveIndex();
+        if (!storeSaveIndex()) {
+          item->dismissed = 0;
+          setStatus(storeReady() ? "关闭提醒失败 / Dismiss failed" : "存储不可用 / Storage unavailable");
+          g_dirty = true;
+          return;
+        }
       }
       g_reminder_id = 0;
       g_screen = ScreenHome;

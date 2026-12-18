@@ -213,6 +213,8 @@ static bool replaceFileAtomically(const char* final_path, const char* temp_path,
   }
   if (!LittleFS.rename(temp_path, final_path)) {
     if (had_old) {
+      // Put the previous index back in this same save if the new file did not land.
+      // 新索引没装上时，这一次保存里就把备份改回正式索引。
       LittleFS.rename(backup_path, final_path);
     }
     LittleFS.remove(temp_path);
@@ -227,7 +229,10 @@ static bool replaceFileAtomically(const char* final_path, const char* temp_path,
 static bool saveIndexInternal(bool keep_backup) {
   const char* temp_path = "/schedule.tmp";
   const char* backup_path = "/schedule.bak";
-  if (!LittleFS.exists(kIndexPath) && LittleFS.exists(backup_path)) {
+  // A previous replace may have left only the backup. Restore it before writing again.
+  // 上次替换若只剩备份，先恢复正式索引，再继续保存。
+  if (!restoreMissingFile(kIndexPath, backup_path)) {
+    g_ready = false;
     return false;
   }
   File f = LittleFS.open(temp_path, "w");
@@ -251,6 +256,9 @@ static bool saveIndexInternal(bool keep_backup) {
     return false;
   }
   if (!replaceFileAtomically(kIndexPath, temp_path, backup_path, keep_backup)) {
+    if (!restoreMissingFile(kIndexPath, backup_path)) {
+      g_ready = false;
+    }
     return false;
   }
   g_prefs.putUInt("next_id", g_next_id);
