@@ -330,9 +330,31 @@ static bool indexFileHasId(uint32_t id) {
   return found;
 }
 
+static void removeLeftoverTemps() {
+  File root = LittleFS.open("/");
+  if (!root) {
+    return;
+  }
+  File entry = root.openNextFile();
+  while (entry) {
+    const char* name = baseName(entry.name());
+    bool drop = endsWith(name, ".tmp");
+    char path[32];
+    snprintf(path, sizeof(path), "/%s", name);
+    entry.close();
+    if (drop) {
+      LittleFS.remove(path);
+    }
+    entry = root.openNextFile();
+  }
+  root.close();
+}
+
 static void recoverInterruptedSave() {
   if (!LittleFS.exists(kSaveJournal)) {
-    removeLeftoverBackups();
+    // Keep .bak files until loadIndex can restore them if the live file is missing.
+    // 先留下 .bak。如果正式文件不在，loadIndex 还要用备份恢复。
+    removeLeftoverTemps();
     return;
   }
   uint32_t id = 0;
@@ -438,6 +460,7 @@ static bool loadIndex() {
     parseLine(buf);
   }
   f.close();
+  removeLeftoverBackups();
   return true;
 }
 
