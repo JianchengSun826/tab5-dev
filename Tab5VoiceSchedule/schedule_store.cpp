@@ -9,7 +9,13 @@ static ScheduleItem g_items[kMaxItems];
 static int g_count = 0;
 static uint32_t g_next_id = 1;
 static bool g_ready = false;
+static bool g_index_loaded = false;
+static bool g_fs_mounted = false;
+static bool g_fs_format_attempted = false;
 static Preferences g_prefs;
+
+static bool recoverInterruptedSave();
+static bool loadIndex();
 
 static bool leapYear(int year) {
   return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
@@ -262,10 +268,64 @@ static bool saveIndexInternal(bool keep_backup) {
     return false;
   }
   g_prefs.putUInt("next_id", g_next_id);
+  // A successful write means the live index is back, so storage can be used again.
+  // 索引写成功，说明存储已经恢复，可以继续保存。
+  g_index_loaded = true;
+  g_ready = true;
+  return true;
+}
+
+static bool mountFilesystem() {
+  if (g_fs_mounted) {
+    return true;
+  }
+  // Format only on the first mount attempt. A later retry must not wipe the flash.
+  // 只在第一次挂载时允许格式化。之后重试不能清掉闪存。
+  bool format_on_fail = !g_fs_format_attempted;
+  g_fs_format_attempted = true;
+  if (!LittleFS.begin(format_on_fail)) {
+    return false;
+  }
+  g_fs_mounted = true;
+  return true;
+}
+
+// Reload only when the in-memory schedule was never loaded. A reload would drop
+// a dismiss or delete that has not been written yet.
+// 只有内存里还没有日程时才重载，避免丢掉尚未写入的关闭或删除。
+static bool recoverStore() {
+  if (g_ready) {
+    return true;
+  }
+  if (!mountFilesystem()) {
+    g_ready = false;
+    return false;
+  }
+  if (!g_index_loaded) {
+    if (!recoverInterruptedSave() || !loadIndex()) {
+      g_ready = false;
+      g_index_loaded = false;
+      return false;
+    }
+    g_index_loaded = true;
+    g_ready = true;
+    storeSort();
+    return true;
+  }
+  // Memory still holds the schedule. Put the live index back if only the backup remains.
+  // 内存里还有日程。如果只剩备份，先把正式索引恢复回来。
+  if (!restoreMissingFile(kIndexPath, "/schedule.bak")) {
+    g_ready = false;
+    return false;
+  }
+  g_ready = true;
   return true;
 }
 
 bool storeSaveIndex() {
+  if (!g_index_loaded && !recoverStore()) {
+    return false;
+  }
   return saveIndexInternal(false);
 }
 
@@ -513,23 +573,33 @@ bool storeBegin() {
   if (g_next_id == 0) {
     g_next_id = 1;
   }
-  if (!LittleFS.begin(true)) {
+  if (!mountFilesystem()) {
     g_ready = false;
+    g_index_loaded = false;
     return false;
   }
   if (!recoverInterruptedSave()) {
     g_ready = false;
+    g_index_loaded = false;
     return false;
   }
-  g_ready = loadIndex();
-  storeSort();
+  g_index_loaded = loadIndex();
+  g_ready = g_index_loaded;
+  if (g_ready) {
+    storeSort();
+  }
   return g_ready;
 }
 
-bool storeReady() { return g_ready; }
+bool storeReady() {
+  if (!g_ready) {
+    recoverStore();
+  }
+  return g_ready;
+}
 
 size_t storeFreeBytes() {
-  if (!g_ready) {
+  if (!storeReady()) {
     return 0;
   }
   size_t total = LittleFS.totalBytes();
@@ -565,7 +635,7 @@ int storeFindById(uint32_t id) {
 uint32_t storeNextId() { return g_next_id; }
 
 bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample_count) {
-  if (!g_ready) {
+  if (!recoverStore()) {
     return false;
   }
   int idx = storeFindById(item.id);
@@ -647,6 +717,9 @@ bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample
 }
 
 bool storeDelete(uint32_t id) {
+  if (!recoverStore()) {
+    return false;
+  }
   int idx = storeFindById(id);
   if (idx < 0) {
     return false;

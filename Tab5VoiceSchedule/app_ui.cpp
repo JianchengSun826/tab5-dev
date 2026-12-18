@@ -699,6 +699,7 @@ static void drawReminder() {
   drawBtn(replay, "回放 Replay", 0x2A4A);
   drawBtn(edit, "修改 Edit", 0x1A49);
   drawBtn(dismiss, "关闭 Dismiss", 0x0480);
+  drawStatusBar();
 }
 
 static void redraw() {
