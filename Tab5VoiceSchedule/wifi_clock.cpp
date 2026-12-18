@@ -148,8 +148,12 @@ void wifiSyncPoll() {
       localtime_r(&now, &local_tm);
       if (rtcWrite(local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
                    local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec)) {
-        g_active.clock_ok = true;
-        clockSettingsSave(g_active);
+        // Save only clock_ok. Do not write back the SSID snapshot from sync start.
+        // 只记下时钟已对准，不要把开始对时时的旧网络设置写回去。
+        ClockSettings latest;
+        clockSettingsLoad(latest);
+        latest.clock_ok = true;
+        clockSettingsSave(latest);
         g_just_applied = true;
         setStatus("网络对时完成", "Network time synced");
       } else {

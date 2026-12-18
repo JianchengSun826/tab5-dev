@@ -48,9 +48,12 @@ static KbTarget g_kb_target = KbTitle;
 static bool g_kb_zh = true;
 static char g_kb_buf[kTitleMaxBytes + 1];
 static char g_pinyin[12];
-static char g_candidates[12][5];
+static char g_candidates[32][5];
 static int g_candidate_count = 0;
 static int g_candidate_page = 0;
+static bool g_kb_shift = false;
+static bool g_kb_symbols = false;
+static constexpr int kCandidateSlots = 7;
 
 static char g_status[80] = {0};
 static uint32_t g_status_until = 0;
@@ -206,7 +209,7 @@ static void rebuildCandidates() {
   }
   const char* exact = lookupExact(g_pinyin);
   auto pushChar = [&](const char* utf8) {
-    if (g_candidate_count >= 12) return;
+    if (g_candidate_count >= 32) return;
     for (int i = 0; i < g_candidate_count; ++i) {
       if (strcmp(g_candidates[i], utf8) == 0) return;
     }
@@ -216,7 +219,7 @@ static void rebuildCandidates() {
   };
   auto pushChars = [&](const char* chars) {
     const unsigned char* p = reinterpret_cast<const unsigned char*>(chars);
-    while (*p && g_candidate_count < 12) {
+    while (*p && g_candidate_count < 32) {
       char one[5] = {0};
       int len = 1;
       if ((*p & 0x80) == 0) len = 1;
@@ -233,7 +236,7 @@ static void rebuildCandidates() {
     return;
   }
   size_t n = strlen(g_pinyin);
-  for (size_t i = 0; i < kPinyinDictCount && g_candidate_count < 12; ++i) {
+  for (size_t i = 0; i < kPinyinDictCount && g_candidate_count < 32; ++i) {
     if (strncmp(kPinyinDict[i].syllable, g_pinyin, n) == 0) {
       const unsigned char* p = reinterpret_cast<const unsigned char*>(kPinyinDict[i].chars);
       if (*p) {
@@ -251,6 +254,9 @@ static void openKeyboard(KbTarget target, Screen ret) {
   g_return_screen = ret;
   g_pinyin[0] = 0;
   g_candidate_count = 0;
+  g_candidate_page = 0;
+  g_kb_shift = false;
+  g_kb_symbols = false;
   if (target == KbTitle) {
     copyTitle(g_kb_buf, sizeof(g_kb_buf), g_draft.title);
     g_kb_zh = g_draft.lang == LangZh;
@@ -599,6 +605,16 @@ static void drawWifi() {
   drawStatusBar();
 }
 
+static const char* keyboardRow(int row) {
+  static const char* kLower[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,.?"};
+  static const char* kUpper[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM,.?"};
+  static const char* kSymbol[] = {"1234567890", "!@#$%^&*()", "-_=+[]{}<>", ";:'\",.?/\\"};
+  if (g_kb_symbols) {
+    return kSymbol[row];
+  }
+  return g_kb_shift ? kUpper[row] : kLower[row];
+}
+
 static void drawKeyboard() {
   M5.Display.fillScreen(TFT_BLACK);
   drawHeader(g_kb_zh ? "中文输入 Pinyin" : "英文输入 English");
@@ -615,32 +631,42 @@ static void drawKeyboard() {
   M5.Display.drawString(shown, 28, 104);
 
   if (g_kb_zh) {
-    for (int i = 0; i < 8; ++i) {
-      int idx = g_candidate_page * 8 + i;
+    for (int i = 0; i < kCandidateSlots; ++i) {
+      int idx = g_candidate_page * kCandidateSlots + i;
       Btn c{16 + i * 156, 144, 148, 52};
       if (idx < g_candidate_count) {
         drawBtn(c, g_candidates[idx], 0x2A4A);
       }
     }
+    if (g_candidate_count > kCandidateSlots) {
+      Btn more{16 + kCandidateSlots * 156, 144, 148, 52};
+      drawBtn(more, "更多 More", 0x1A49);
+    }
   }
 
-  const char* rows[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,.?"};
   int y0 = g_kb_zh ? 210 : 160;
   for (int r = 0; r < 4; ++r) {
-    int n = strlen(rows[r]);
+    const char* row = keyboardRow(r);
+    int n = strlen(row);
     int bw = 108;
     int x0 = (W() - n * bw) / 2;
     for (int i = 0; i < n; ++i) {
       Btn k{x0 + i * bw, y0 + r * 70, bw - 8, 62};
-      char lab[2] = {rows[r][i], 0};
+      char lab[2] = {row[i], 0};
       drawBtn(k, lab, 0x3186);
     }
   }
-  Btn lang{16, H() - 84, 180, 68};
-  Btn space{210, H() - 84, 280, 68};
-  Btn del{504, H() - 84, 180, 68};
-  Btn ok{W() - 220, H() - 84, 204, 68};
+  Btn lang{16, H() - 84, 140, 68};
+  Btn shift{164, H() - 84, 120, 68};
+  Btn sym{292, H() - 84, 120, 68};
+  Btn space{420, H() - 84, 200, 68};
+  Btn del{630, H() - 84, 160, 68};
+  Btn ok{W() - 230, H() - 84, 214, 68};
   drawBtn(lang, g_kb_zh ? "EN" : "中文", 0x2A4A);
+  if (!g_kb_zh) {
+    drawBtn(shift, g_kb_shift ? "小写 abc" : "大写 ABC", 0x2A4A);
+    drawBtn(sym, g_kb_symbols ? "字母 abc" : "符号 Sym", 0x2A4A);
+  }
   drawBtn(space, "空格 Space", 0x3186);
   drawBtn(del, "删除 Del", 0x7800);
   drawBtn(ok, "完成 Done", 0x0480);
@@ -940,7 +966,10 @@ static void handleTap(int x, int y) {
     }
     if (hit(del, x, y)) {
       audioStopPlayback();
-      storeDelete(g_detail_id);
+      if (!storeDelete(g_detail_id)) {
+        setStatus("删除失败 / Delete failed");
+        return;
+      }
       g_screen = ScreenHome;
       setStatus("已删除 / Deleted");
     }
@@ -1014,8 +1043,8 @@ static void handleTap(int x, int y) {
 
   if (g_screen == ScreenKeyboard) {
     if (g_kb_zh) {
-      for (int i = 0; i < 8; ++i) {
-        int idx = g_candidate_page * 8 + i;
+      for (int i = 0; i < kCandidateSlots; ++i) {
+        int idx = g_candidate_page * kCandidateSlots + i;
         Btn c{16 + i * 156, 144, 148, 52};
         if (idx < g_candidate_count && hit(c, x, y)) {
           utf8Append(g_kb_buf, g_kb_target == KbTitle ? sizeof(g_draft.title) : sizeof(g_kb_buf), g_candidates[idx]);
@@ -1025,17 +1054,24 @@ static void handleTap(int x, int y) {
           return;
         }
       }
+      Btn more{16 + kCandidateSlots * 156, 144, 148, 52};
+      if (g_candidate_count > kCandidateSlots && hit(more, x, y)) {
+        int pages = (g_candidate_count + kCandidateSlots - 1) / kCandidateSlots;
+        g_candidate_page = (g_candidate_page + 1) % pages;
+        g_dirty = true;
+        return;
+      }
     }
-    const char* rows[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm,.?"};
     int y0 = g_kb_zh ? 210 : 160;
     for (int r = 0; r < 4; ++r) {
-      int n = strlen(rows[r]);
+      const char* row = keyboardRow(r);
+      int n = strlen(row);
       int bw = 108;
       int x0 = (W() - n * bw) / 2;
       for (int i = 0; i < n; ++i) {
         Btn k{x0 + i * bw, y0 + r * 70, bw - 8, 62};
         if (hit(k, x, y)) {
-          char ch = rows[r][i];
+          char ch = row[i];
           if (g_kb_zh && ch >= 'a' && ch <= 'z') {
             size_t len = strlen(g_pinyin);
             if (len + 1 < sizeof(g_pinyin)) {
@@ -1055,24 +1091,44 @@ static void handleTap(int x, int y) {
         }
       }
     }
-    Btn lang{16, H() - 84, 180, 68};
-    Btn space{210, H() - 84, 280, 68};
-    Btn del{504, H() - 84, 180, 68};
-    Btn ok{W() - 220, H() - 84, 204, 68};
+    Btn lang{16, H() - 84, 140, 68};
+    Btn shift{164, H() - 84, 120, 68};
+    Btn sym{292, H() - 84, 120, 68};
+    Btn space{420, H() - 84, 200, 68};
+    Btn del{630, H() - 84, 160, 68};
+    Btn ok{W() - 230, H() - 84, 214, 68};
     if (hit(lang, x, y) && g_kb_target == KbTitle) {
       g_kb_zh = !g_kb_zh;
+      g_kb_shift = false;
+      g_kb_symbols = false;
       g_pinyin[0] = 0;
       rebuildCandidates();
       g_dirty = true;
       return;
     }
+    if (!g_kb_zh && hit(shift, x, y)) {
+      g_kb_shift = !g_kb_shift;
+      g_kb_symbols = false;
+      g_dirty = true;
+      return;
+    }
+    if (!g_kb_zh && hit(sym, x, y)) {
+      g_kb_symbols = !g_kb_symbols;
+      g_dirty = true;
+      return;
+    }
     if (hit(space, x, y)) {
       if (g_kb_zh && g_candidate_count > 0) {
-        utf8Append(g_kb_buf, sizeof(g_draft.title), g_candidates[0]);
+        int first = g_candidate_page * kCandidateSlots;
+        if (first >= g_candidate_count) first = 0;
+        utf8Append(g_kb_buf, sizeof(g_draft.title), g_candidates[first]);
         g_pinyin[0] = 0;
         rebuildCandidates();
       } else {
-        utf8Append(g_kb_buf, sizeof(g_kb_buf), " ");
+        size_t cap = sizeof(g_kb_buf);
+        if (g_kb_target == KbSsid) cap = kSsidMax + 1;
+        if (g_kb_target == KbPass) cap = kPassMax + 1;
+        utf8Append(g_kb_buf, cap, " ");
       }
       g_dirty = true;
       return;
@@ -1163,6 +1219,17 @@ void uiLoop() {
     clockSettingsLoad(g_settings);
     setStatus("网络对时完成 / Time synced");
   }
+  static char last_wifi_zh[48] = {0};
+  static char last_wifi_en[48] = {0};
+  if (strcmp(last_wifi_zh, wifiSyncStatusZh()) != 0 || strcmp(last_wifi_en, wifiSyncStatusEn()) != 0) {
+    strncpy(last_wifi_zh, wifiSyncStatusZh(), sizeof(last_wifi_zh) - 1);
+    last_wifi_zh[sizeof(last_wifi_zh) - 1] = 0;
+    strncpy(last_wifi_en, wifiSyncStatusEn(), sizeof(last_wifi_en) - 1);
+    last_wifi_en[sizeof(last_wifi_en) - 1] = 0;
+    if (g_screen == ScreenWifi) {
+      g_dirty = true;
+    }
+  }
 
   if (g_screen == ScreenRecord && audioIsRecording()) {
     audioPollRecord();
@@ -1185,7 +1252,10 @@ void uiLoop() {
   }
 
   uint32_t due = findDueReminder();
-  if (due != 0 && g_screen != ScreenReminder && g_screen != ScreenRecord && g_screen != ScreenKeyboard) {
+  // Do not leave an unsaved confirmation when a reminder becomes due.
+  // 确认页还没保存时，先不打断，避免丢掉刚录的内容。
+  if (due != 0 && g_screen != ScreenReminder && g_screen != ScreenRecord &&
+      g_screen != ScreenKeyboard && g_screen != ScreenConfirm) {
     g_reminder_id = due;
     g_screen = ScreenReminder;
     g_last_tone_ms = 0;
@@ -1207,7 +1277,7 @@ void uiLoop() {
 
   if (millis() - g_last_clock_draw_ms >= 1000) {
     g_last_clock_draw_ms = millis();
-    if (g_screen == ScreenHome || g_screen == ScreenReminder) {
+    if (g_screen == ScreenHome || g_screen == ScreenReminder || g_screen == ScreenWifi) {
       g_dirty = true;
     }
   }

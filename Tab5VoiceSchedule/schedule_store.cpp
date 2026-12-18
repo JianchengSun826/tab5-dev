@@ -76,62 +76,169 @@ static void sanitizeTitle(char* title) {
   }
 }
 
-static void writeLe16(File& f, uint16_t v) {
+static bool writeLe16(File& f, uint16_t v) {
   uint8_t b[2] = {static_cast<uint8_t>(v & 0xFF), static_cast<uint8_t>((v >> 8) & 0xFF)};
-  f.write(b, 2);
+  return f.write(b, 2) == 2;
 }
 
-static void writeLe32(File& f, uint32_t v) {
+static bool writeLe32(File& f, uint32_t v) {
   uint8_t b[4] = {
       static_cast<uint8_t>(v & 0xFF),
       static_cast<uint8_t>((v >> 8) & 0xFF),
       static_cast<uint8_t>((v >> 16) & 0xFF),
       static_cast<uint8_t>((v >> 24) & 0xFF),
   };
-  f.write(b, 4);
+  return f.write(b, 4) == 4;
 }
 
-static bool writeWavFile(uint32_t id, const int16_t* samples, size_t sample_count) {
+static void wavTempPathFor(uint32_t id, char* out, size_t out_len) {
+  snprintf(out, out_len, "/r%lu.tmp", static_cast<unsigned long>(id));
+}
+
+static void wavBackupPathFor(uint32_t id, char* out, size_t out_len) {
+  snprintf(out, out_len, "/r%lu.bak", static_cast<unsigned long>(id));
+}
+
+static bool writeAll(File& f, const uint8_t* data, size_t len) {
+  return f.write(data, len) == len;
+}
+
+static bool writeWavTemp(uint32_t id, const int16_t* samples, size_t sample_count) {
   char path[24];
-  wavPathFor(id, path, sizeof(path));
+  wavTempPathFor(id, path, sizeof(path));
+  if (LittleFS.exists(path)) {
+    LittleFS.remove(path);
+  }
   File f = LittleFS.open(path, "w");
   if (!f) {
     return false;
   }
   const uint32_t data_bytes = static_cast<uint32_t>(sample_count * sizeof(int16_t));
-  f.write(reinterpret_cast<const uint8_t*>("RIFF"), 4);
-  writeLe32(f, 36 + data_bytes);
-  f.write(reinterpret_cast<const uint8_t*>("WAVE"), 4);
-  f.write(reinterpret_cast<const uint8_t*>("fmt "), 4);
-  writeLe32(f, 16);
-  writeLe16(f, 1);
-  writeLe16(f, 1);
-  writeLe32(f, kSampleRate);
-  writeLe32(f, kSampleRate * 2);
-  writeLe16(f, 2);
-  writeLe16(f, 16);
-  f.write(reinterpret_cast<const uint8_t*>("data"), 4);
-  writeLe32(f, data_bytes);
-  size_t written = f.write(reinterpret_cast<const uint8_t*>(samples), data_bytes);
+  bool ok = writeAll(f, reinterpret_cast<const uint8_t*>("RIFF"), 4);
+  ok = ok && writeLe32(f, 36 + data_bytes);
+  ok = ok && writeAll(f, reinterpret_cast<const uint8_t*>("WAVE"), 4);
+  ok = ok && writeAll(f, reinterpret_cast<const uint8_t*>("fmt "), 4);
+  ok = ok && writeLe32(f, 16);
+  ok = ok && writeLe16(f, 1);
+  ok = ok && writeLe16(f, 1);
+  ok = ok && writeLe32(f, kSampleRate);
+  ok = ok && writeLe32(f, kSampleRate * 2);
+  ok = ok && writeLe16(f, 2);
+  ok = ok && writeLe16(f, 16);
+  ok = ok && writeAll(f, reinterpret_cast<const uint8_t*>("data"), 4);
+  ok = ok && writeLe32(f, data_bytes);
+  size_t written = ok ? f.write(reinterpret_cast<const uint8_t*>(samples), data_bytes) : 0;
+  f.flush();
   f.close();
-  return written == data_bytes;
+  if (!ok || written != data_bytes) {
+    LittleFS.remove(path);
+    return false;
+  }
+  return true;
+}
+
+static bool commitWavTemp(uint32_t id) {
+  char path[24];
+  char tmp[24];
+  char bak[24];
+  wavPathFor(id, path, sizeof(path));
+  wavTempPathFor(id, tmp, sizeof(tmp));
+  wavBackupPathFor(id, bak, sizeof(bak));
+  if (LittleFS.exists(bak)) {
+    LittleFS.remove(bak);
+  }
+  bool had_old = LittleFS.exists(path);
+  if (had_old && !LittleFS.rename(path, bak)) {
+    LittleFS.remove(tmp);
+    return false;
+  }
+  if (!LittleFS.rename(tmp, path)) {
+    if (had_old) {
+      LittleFS.rename(bak, path);
+    }
+    LittleFS.remove(tmp);
+    return false;
+  }
+  return true;
+}
+
+static void discardWavTemp(uint32_t id) {
+  char tmp[24];
+  wavTempPathFor(id, tmp, sizeof(tmp));
+  if (LittleFS.exists(tmp)) {
+    LittleFS.remove(tmp);
+  }
+}
+
+static void finishWavCommit(uint32_t id, bool keep_new) {
+  char path[24];
+  char bak[24];
+  wavPathFor(id, path, sizeof(path));
+  wavBackupPathFor(id, bak, sizeof(bak));
+  if (!LittleFS.exists(bak)) {
+    if (!keep_new && LittleFS.exists(path)) {
+      LittleFS.remove(path);
+    }
+    return;
+  }
+  if (keep_new) {
+    LittleFS.remove(bak);
+    return;
+  }
+  if (LittleFS.exists(path)) {
+    LittleFS.remove(path);
+  }
+  LittleFS.rename(bak, path);
+}
+
+static bool replaceFileAtomically(const char* final_path, const char* temp_path, const char* backup_path) {
+  if (LittleFS.exists(backup_path)) {
+    LittleFS.remove(backup_path);
+  }
+  bool had_old = LittleFS.exists(final_path);
+  if (had_old && !LittleFS.rename(final_path, backup_path)) {
+    LittleFS.remove(temp_path);
+    return false;
+  }
+  if (!LittleFS.rename(temp_path, final_path)) {
+    if (had_old) {
+      LittleFS.rename(backup_path, final_path);
+    }
+    LittleFS.remove(temp_path);
+    return false;
+  }
+  if (LittleFS.exists(backup_path)) {
+    LittleFS.remove(backup_path);
+  }
+  return true;
 }
 
 bool storeSaveIndex() {
-  File f = LittleFS.open(kIndexPath, "w");
+  const char* temp_path = "/schedule.tmp";
+  const char* backup_path = "/schedule.bak";
+  File f = LittleFS.open(temp_path, "w");
   if (!f) {
     return false;
   }
-  f.println("V1");
-  for (int i = 0; i < g_count; ++i) {
+  bool ok = f.println("V1") > 0;
+  for (int i = 0; ok && i < g_count; ++i) {
     ScheduleItem item = g_items[i];
     sanitizeTitle(item.title);
-    f.printf("%lu\t%d\t%d\t%d\t%d\t%d\t%u\t%u\t%u\t%u\t%s\n",
-             static_cast<unsigned long>(item.id),
-             item.year, item.month, item.day, item.hour, item.minute,
-             item.lead_min, item.lang, item.dismissed, item.has_wav, item.title);
+    int n = f.printf("%lu\t%d\t%d\t%d\t%d\t%d\t%u\t%u\t%u\t%u\t%s\n",
+                     static_cast<unsigned long>(item.id),
+                     item.year, item.month, item.day, item.hour, item.minute,
+                     item.lead_min, item.lang, item.dismissed, item.has_wav, item.title);
+    ok = n > 0;
   }
+  f.flush();
   f.close();
+  if (!ok) {
+    LittleFS.remove(temp_path);
+    return false;
+  }
+  if (!replaceFileAtomically(kIndexPath, temp_path, backup_path)) {
+    return false;
+  }
   g_prefs.putUInt("next_id", g_next_id);
   return true;
 }
@@ -162,6 +269,13 @@ static void parseLine(char* line) {
   char path[24];
   wavPathFor(item.id, path, sizeof(path));
   if (item.has_wav && !LittleFS.exists(path)) {
+    char bak[24];
+    wavBackupPathFor(item.id, bak, sizeof(bak));
+    if (LittleFS.exists(bak)) {
+      LittleFS.rename(bak, path);
+    }
+  }
+  if (item.has_wav && !LittleFS.exists(path)) {
     item.has_wav = 0;
   }
   g_items[g_count++] = item;
@@ -169,6 +283,12 @@ static void parseLine(char* line) {
 
 static bool loadIndex() {
   g_count = 0;
+  const char* backup_path = "/schedule.bak";
+  if (!LittleFS.exists(kIndexPath) && LittleFS.exists(backup_path)) {
+    LittleFS.rename(backup_path, kIndexPath);
+  } else if (LittleFS.exists(backup_path)) {
+    LittleFS.remove(backup_path);
+  }
   if (!LittleFS.exists(kIndexPath)) {
     return true;
   }
@@ -265,30 +385,71 @@ bool storeUpsert(const ScheduleItem& item, const int16_t* samples, size_t sample
     return false;
   }
   int idx = storeFindById(item.id);
-  if (idx < 0) {
-    if (g_count >= kMaxItems) {
-      return false;
-    }
-    idx = g_count++;
+  bool inserting = idx < 0;
+  if (inserting && g_count >= kMaxItems) {
+    return false;
   }
   ScheduleItem copy = item;
   sanitizeTitle(copy.title);
+  bool wrote_wav = false;
   if (samples && sample_count > 0) {
-    size_t need = sample_count * sizeof(int16_t) + 128;
-    if (storeFreeBytes() < need && !copy.has_wav) {
+    size_t need = sample_count * sizeof(int16_t) + 256;
+    if (storeFreeBytes() < need) {
       return false;
     }
-    if (!writeWavFile(copy.id, samples, sample_count)) {
+    if (!writeWavTemp(copy.id, samples, sample_count)) {
+      discardWavTemp(copy.id);
+      return false;
+    }
+    if (!commitWavTemp(copy.id)) {
+      discardWavTemp(copy.id);
       return false;
     }
     copy.has_wav = 1;
+    wrote_wav = true;
   }
-  g_items[idx] = copy;
+  ScheduleItem previous;
+  bool had_previous = !inserting;
+  if (had_previous) {
+    previous = g_items[idx];
+  } else {
+    idx = g_count;
+    g_items[g_count++] = copy;
+  }
+  if (!inserting) {
+    g_items[idx] = copy;
+  }
+  uint32_t previous_next = g_next_id;
   if (copy.id >= g_next_id) {
     g_next_id = copy.id + 1;
   }
   storeSort();
-  return storeSaveIndex();
+  if (!storeSaveIndex()) {
+    if (inserting) {
+      int now = storeFindById(copy.id);
+      if (now >= 0) {
+        for (int i = now; i < g_count - 1; ++i) {
+          g_items[i] = g_items[i + 1];
+        }
+        --g_count;
+      }
+    } else {
+      int now = storeFindById(previous.id);
+      if (now >= 0) {
+        g_items[now] = previous;
+      }
+      storeSort();
+    }
+    g_next_id = previous_next;
+    if (wrote_wav) {
+      finishWavCommit(copy.id, false);
+    }
+    return false;
+  }
+  if (wrote_wav) {
+    finishWavCommit(copy.id, true);
+  }
+  return true;
 }
 
 bool storeDelete(uint32_t id) {
@@ -296,16 +457,29 @@ bool storeDelete(uint32_t id) {
   if (idx < 0) {
     return false;
   }
+  ScheduleItem removed = g_items[idx];
+  for (int i = idx; i < g_count - 1; ++i) {
+    g_items[i] = g_items[i + 1];
+  }
+  --g_count;
+  if (!storeSaveIndex()) {
+    if (g_count < kMaxItems) {
+      g_items[g_count++] = removed;
+      storeSort();
+    }
+    return false;
+  }
   char path[24];
   wavPathFor(id, path, sizeof(path));
   if (LittleFS.exists(path)) {
     LittleFS.remove(path);
   }
-  for (int i = idx; i < g_count - 1; ++i) {
-    g_items[i] = g_items[i + 1];
+  char bak[24];
+  wavBackupPathFor(id, bak, sizeof(bak));
+  if (LittleFS.exists(bak)) {
+    LittleFS.remove(bak);
   }
-  --g_count;
-  return storeSaveIndex();
+  return true;
 }
 
 bool storeLoadWav(uint32_t id, int16_t** samples_out, size_t* count_out) {
